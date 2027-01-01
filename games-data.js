@@ -10,6 +10,7 @@
   var LOCAL_DB_VERSION = 1;
 
   var HOST_DB_CANDIDATES = [
+    'ielts_offline_pwa_db',
     'ielts_app_db',
     'IeltsMasterDB',
     'ielts_vocab_db',
@@ -42,7 +43,7 @@
     repetitions: ['repetitions', 'reps', 'reviewCount'],
     wrongCount: ['wrongCount', 'mistakes', 'errors', 'wrong_count', 'lapses'],
     learnedToday: ['learnedToday', 'learned_today', 'studiedToday'],
-    lastStudiedAt: ['lastStudiedAt', 'last_studied_at', 'lastReview', 'updatedAt']
+    lastStudiedAt: ['lastStudiedAt', 'last_studied_at', 'lastReviewedAt', 'lastReview', 'updatedAt']
   };
 
   function hasOwn(obj, key) {
@@ -1664,18 +1665,22 @@
       : hasOwn(result, 'reviewCount')
       ? 'reviewCount'
       : 'repetitions';
-    var wrongKey = hasOwn(result, 'mistakes')
+    var lastKey = hasOwn(result, 'lastReviewedAt')
+      ? 'lastReviewedAt'
+      : hasOwn(result, 'last_studied_at')
+      ? 'last_studied_at'
+      : hasOwn(result, 'lastReview')
+      ? 'lastReview'
+      : 'lastStudiedAt';
+    var wrongKey = hasOwn(result, 'lapses')
+      ? 'lapses'
+      : hasOwn(result, 'mistakes')
       ? 'mistakes'
       : hasOwn(result, 'errors')
       ? 'errors'
       : hasOwn(result, 'wrong_count')
       ? 'wrong_count'
       : 'wrongCount';
-    var lastKey = hasOwn(result, 'last_studied_at')
-      ? 'last_studied_at'
-      : hasOwn(result, 'lastReview')
-      ? 'lastReview'
-      : 'lastStudiedAt';
 
     if (typeof src.nextReview === 'number') result[nextReviewKey] = src.nextReview;
     if (typeof src.easeFactor === 'number') result[efKey] = src.easeFactor;
