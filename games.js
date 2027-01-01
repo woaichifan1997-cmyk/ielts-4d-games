@@ -597,22 +597,20 @@
             for (i = 0; i < rawSrs.length; i += 1) {
               var sr = rawSrs[i];
               if (!sr || typeof sr !== 'object') continue;
-              var sKey = String(sr.word || sr.term || sr.id || '').toLowerCase().trim();
+              var sKey = String(sr.wordId || sr.word || sr.term || sr.id || '').toLowerCase().trim();
               if (sKey) {
-                if (!hostRecordMap[sKey]) {
-                  hostRecordMap[sKey] = { storeName: found.srsStore, raw: sr };
-                }
+                hostRecordMap[sKey] = { storeName: found.srsStore, raw: sr, isSrsStore: true };
                 var normSr = Data.normalizeHostWordRecord({
-                  id: sr.id || sKey,
-                  word: sr.word || sr.term || sKey,
+                  id: sr.wordId || sr.id || sKey,
+                  word: sr.wordId || sr.word || sr.term || sKey,
                   zh: sr.zh || sr.meaning || '(宿主SRS)',
-                  nextReview: sr.nextReview || sr.dueAt || sr.next_review,
-                  easeFactor: sr.easeFactor || sr.ease || sr.ef,
-                  interval: sr.interval || sr.intervalDays,
-                  repetitions: sr.repetitions || sr.reps,
-                  wrongCount: sr.wrongCount || sr.mistakes || sr.errors,
+                  nextReview: sr.dueAt || sr.nextReview || sr.next_review,
+                  easeFactor: sr.ease || sr.easeFactor || sr.ef,
+                  interval: sr.intervalDays || sr.interval,
+                  repetitions: sr.reps || sr.repetitions,
+                  wrongCount: sr.lapses || sr.wrongCount || sr.mistakes || sr.errors,
                   learnedToday: sr.learnedToday,
-                  lastStudiedAt: sr.lastStudiedAt || sr.lastReview || sr.updatedAt
+                  lastStudiedAt: sr.lastReviewedAt || sr.lastStudiedAt || sr.lastReview || sr.updatedAt
                 }, i);
                 if (normSr && normSr._hostMeta) {
                   mergeIntoProgress('word:' + sKey, normSr._hostMeta);
@@ -622,18 +620,18 @@
 
             for (i = 0; i < rawMistakes.length; i += 1) {
               var mr = rawMistakes[i];
-              if (!mr || typeof mr !== 'object') continue;
-              var mKey = String(mr.word || mr.term || mr.id || '').toLowerCase().trim();
+              if (!mr || typeof mr !== 'object' || mr.resolved) continue;
+              var mKey = String(mr.refId || mr.word || mr.term || mr.id || '').toLowerCase().trim();
               if (mKey) {
                 var prev = memorySnapshot.progress['word:' + mKey] || {};
                 memorySnapshot.progress['word:' + mKey] = {
                   id: 'word:' + mKey,
                   wrongCount: Math.max(prev.wrongCount || 0, Number(mr.wrongCount || mr.count || 1) || 1),
-                  nextReview: prev.nextReview || Date.now(),
+                  nextReview: prev.nextReview || Number(mr.nextReviewAt) || Date.now(),
                   easeFactor: prev.easeFactor || 2.3,
                   interval: prev.interval || 0,
                   repetitions: prev.repetitions || 0,
-                  lastStudiedAt: prev.lastStudiedAt || Date.now(),
+                  lastStudiedAt: prev.lastStudiedAt || Number(mr.updatedAt) || Date.now(),
                   learnedToday: Boolean(prev.learnedToday)
                 };
               }
@@ -969,28 +967,99 @@
         localWritten += 1;
         tasks.push(saveProgressItem(o.progressId, updated));
 
-        if (hostDbInfo && o.wordKey && hasOwn(hostRecordMap, o.wordKey)) {
-          (function (entry, patch) {
-            tasks.push(
-              new Promise(function (resolve) {
-                try {
-                  var tx = hostDbInfo.db.transaction(entry.storeName, 'readwrite');
-                  var merged = Data.mergeSrsIntoHostRecord(entry.raw, patch);
-                  var req = tx.objectStore(entry.storeName).put(merged);
-                  req.onsuccess = function () {
-                    entry.raw = merged;
-                    hostWritten += 1;
-                    resolve(true);
-                  };
-                  req.onerror = function () {
+        if (hostDbInfo && o.wordKey) {
+          if (hostDbInfo.name === 'ielts_offline_pwa_db' && hostDbInfo.srsStore) {
+            (function (outcome, patch) {
+              tasks.push(
+                new Promise(function (resolve) {
+                  try {
+                    var tx = hostDbInfo.db.transaction(hostDbInfo.srsStore, 'readwrite');
+                    var st = tx.objectStore(hostDbInfo.srsStore);
+                    var existing = hasOwn(hostRecordMap, outcome.wordKey) && hostRecordMap[outcome.wordKey].isSrsStore
+                      ? hostRecordMap[outcome.wordKey].raw
+                      : {
+                          wordId: outcome.wordKey,
+                          reps: 0,
+                          intervalDays: 0,
+                          ease: 2.5,
+                          lapses: 0,
+                          dueAt: now,
+                          status: 'learning',
+                          lastReviewedAt: now
+                        };
+                    var merged = Data.mergeSrsIntoHostRecord(existing, patch);
+                    merged.wordId = outcome.wordKey;
+                    merged.status = merged.intervalDays >= 21 ? 'mastered' : (merged.reps > 0 ? 'review' : 'learning');
+                    var req = st.put(merged);
+                    req.onsuccess = function () {
+                      hostRecordMap[outcome.wordKey] = { storeName: hostDbInfo.srsStore, raw: merged, isSrsStore: true };
+                      hostWritten += 1;
+                      resolve(true);
+                    };
+                    req.onerror = function () { resolve(false); };
+                  } catch (err) {
                     resolve(false);
-                  };
-                } catch (err) {
-                  resolve(false);
-                }
-              })
-            );
-          })(hostRecordMap[o.wordKey], updated);
+                  }
+                })
+              );
+              if (outcome.wrongCount > 0 && hostDbInfo.mistakeStore) {
+                tasks.push(
+                  new Promise(function (resolve) {
+                    try {
+                      var mtx = hostDbInfo.db.transaction(hostDbInfo.mistakeStore, 'readwrite');
+                      var mst = mtx.objectStore(hostDbInfo.mistakeStore);
+                      var mKey = 'word:' + outcome.wordKey;
+                      var gReq = mst.get(mKey);
+                      gReq.onsuccess = function () {
+                        var ex = gReq.result;
+                        var rec = {
+                          key: mKey,
+                          module: 'word',
+                          refId: outcome.wordKey,
+                          prompt: outcome.wordKey + (outcome.ipa ? ' ' + outcome.ipa : ''),
+                          answer: outcome.label || outcome.wordKey,
+                          note: outcome.mnemonic || '',
+                          wrongCount: (ex && Number(ex.wrongCount) ? Number(ex.wrongCount) : 0) + outcome.wrongCount,
+                          ebbinghausStep: 0,
+                          nextReviewAt: now + 12 * 3600000,
+                          resolved: false,
+                          updatedAt: now
+                        };
+                        var pReq = mst.put(rec);
+                        pReq.onsuccess = function () { resolve(true); };
+                        pReq.onerror = function () { resolve(false); };
+                      };
+                      gReq.onerror = function () { resolve(false); };
+                    } catch (err) {
+                      resolve(false);
+                    }
+                  })
+                );
+              }
+            })(o, updated);
+          } else if (hasOwn(hostRecordMap, o.wordKey)) {
+            (function (entry, patch) {
+              tasks.push(
+                new Promise(function (resolve) {
+                  try {
+                    var tx = hostDbInfo.db.transaction(entry.storeName, 'readwrite');
+                    var merged = Data.mergeSrsIntoHostRecord(entry.raw, patch);
+                    var req = tx.objectStore(entry.storeName).put(merged);
+                    req.onsuccess = function () {
+                      entry.raw = merged;
+                      hostWritten += 1;
+                      resolve(true);
+                    };
+                    req.onerror = function () {
+                      resolve(false);
+                    };
+                  } catch (err) {
+                    resolve(false);
+                  }
+                })
+              );
+            })(hostRecordMap[o.wordKey], updated);
+          }
         }
       }
 
@@ -2910,9 +2979,15 @@
     }
     var backBtn = document.getElementById('btn-back');
     var brand = document.getElementById('brand-mark');
+    var hostHome = document.getElementById('btn-host-home');
     if (backBtn && brand) {
       backBtn.hidden = name === 'hub';
       brand.hidden = name !== 'hub';
+    }
+    if (hostHome) {
+      var st = StorageHub.getStatus();
+      var fromApp = typeof root.location === 'object' && String(root.location.search || '').indexOf('from=app') !== -1;
+      hostHome.hidden = name !== 'hub' || !(fromApp || st.hostName === 'ielts_offline_pwa_db');
     }
     if (typeof root.scrollTo === 'function') {
       try { root.scrollTo(0, 0); } catch (err) {}
@@ -3674,6 +3749,7 @@
       AudioEngine.configure(state.settings);
       renderHeaderState();
       syncSettingsUi();
+      showView('hub');
       renderHub();
     });
   }
